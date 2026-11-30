@@ -1,0 +1,93 @@
+name: Client-certificate APK (fork)
+
+# Fork-only: checks and a signed release APK for the client-certificate
+# branch. Not part of the upstream pull request.
+on:
+  push:
+    branches: [client-certificate-ci]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  checks:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: pnpm/action-setup@v6.1.1
+      - uses: actions/setup-node@v7
+        with:
+          node-version: '22'
+          cache: 'pnpm'
+      - run: pnpm install
+      - run: pnpm typecheck
+      - run: pnpm lint
+      - run: pnpm test:run
+      - run: pnpm exec playwright install --with-deps chromium
+      - run: pnpm test:e2e e2e/client-certificate.spec.ts e2e/smoke.spec.ts --project=chromium
+
+  build-signed-apk:
+    needs: checks
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: pnpm/action-setup@v6.1.1
+      - uses: actions/setup-node@v7
+        with:
+          node-version: '22'
+          cache: 'pnpm'
+      - run: pnpm install
+      - run: pnpm build
+      - uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: '21'
+      - uses: android-actions/setup-android@v4
+      - run: npx cap sync android
+
+      - name: Decode release keystore
+        run: |
+          mkdir -p android/keystore
+          echo "${{ secrets.ANDROID_KEYSTORE_BASE64 }}" | base64 -d > android/keystore/calino-release.jks
+
+      - name: Write keystore.properties
+        run: |
+          cat > android/keystore.properties <<PROPS
+          storeFile=keystore/calino-release.jks
+          storePassword=${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          keyAlias=${{ secrets.ANDROID_KEY_ALIAS }}
+          keyPassword=${{ secrets.ANDROID_KEY_PASSWORD }}
+          PROPS
+
+      - name: Build signed release APK
+        working-directory: android
+        run: ./gradlew assembleRelease
+
+      - name: Verify signature and name the APK
+        id: apk
+        run: |
+          version="$(node -p "require('./package.json').version")"
+          tag="v${version}-clientcert.${{ github.run_number }}"
+          apksigner="$(ls "$ANDROID_HOME"/build-tools/*/apksigner | sort -V | tail -1)"
+          "$apksigner" verify --print-certs android/app/build/outputs/apk/release/app-release.apk
+          cp android/app/build/outputs/apk/release/app-release.apk "calino-${tag}.apk"
+          echo "tag=${tag}" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: calino-${{ steps.apk.outputs.tag }}
+          path: calino-*.apk
+
+      - name: Publish release on the fork
+        uses: softprops/action-gh-release@v3
+        with:
+          tag_name: ${{ steps.apk.outputs.tag }}
+          target_commitish: ${{ github.sha }}
+          name: Calino ${{ steps.apk.outputs.tag }}
+          prerelease: true
+          body: |
+            Calino with TLS client certificate support (Android), built from
+            `${{ github.sha }}` on Pwnion/calino. Signed with the fork's own key,
+            so it cannot upgrade an install of the upstream release APK.
+          files: calino-*.apk
